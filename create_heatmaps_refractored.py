@@ -34,6 +34,12 @@ from __future__ import print_function
 # Feature-extraction caching (skip re-running the encoder if a slide's .pt/.h5
 # already exist) and the original ROI-heatmap fallback/skip behavior are preserved.
 
+# dir_clam_common="/data/pa_cpgarchive/users/Catherine/P4/experiments/20250527_common/"
+
+# #Set the environment variable for UNI model
+# export UNI_CKPT_PATH=${dir_clam_common}"pytorch_model.bin"
+#PYTHON_BASIC_REPL=1 python
+
 import numpy as np
 import argparse
 import torch
@@ -50,20 +56,18 @@ import h5py
 import yaml
 from wsi_core.batch_process_utils import initialize_df
 from wsi_core.WholeSlideImage import WholeSlideImage
-from vis_utils.heatmap_utils_refractored import initialize_wsi, drawHeatmap, compute_from_patches, infer_slide, save_hdf5
+from vis_utils.heatmap_utils_refractored import initialize_wsi, drawHeatmap, compute_from_patches, infer_slide, save_hdf5, get_all_attention_scores
 from wsi_core.wsi_utils import sample_rois
 from dataset_modules.wsi_dataset import Wsi_Region_FromCoords
 from tqdm import tqdm
 
 
 parser = argparse.ArgumentParser(description='Heatmap inference script')
-parser.add_argument('--save_exp_code', type=str, default=None,
-                    help='experiment code')
+parser.add_argument('--save_exp_code', type=str, default=None,help='experiment code')
 parser.add_argument('--overlap', type=float, default=None)
 parser.add_argument('--config_file', type=str, default="heatmap_config_template.yaml")
 args = parser.parse_args()
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
 
 def parse_config_dict(args, config_dict):
     if args.save_exp_code is not None:
@@ -315,6 +319,44 @@ def load_provided_coords(coord_path, default_patch_size):
     return coords, patch_size
 
 
+def build_overlap_coords_from_provided(coords, tile_size, overlap, top_left=None, bot_right=None):
+    """
+    Re-tile the provided (non-overlapping, grid-aligned) level-0 tiles at
+    stride tile*(1-overlap). A shifted tile is kept only if every grid cell it
+    covers is itself a provided tile, so the overlap tiling never leaves the
+    upstream tissue mask. Assumes the provided tiles lie on a regular grid with
+    stride equal to the tile size (as produced by slide2vec).
+    """
+    coords = np.asarray(coords, dtype=np.int64)
+    tile = np.asarray(tile_size, dtype=np.int64)
+    step = np.maximum((tile * (1 - overlap)).astype(np.int64), 1)
+    n_off = np.ceil(tile / step).astype(int)
+    # Membership lookup on the provided grid
+    big = int(coords[:, 1].max() + 2 * tile[1] + 1)
+    key = lambda c: c[:, 0] * big + c[:, 1]
+    provided_keys = key(coords)
+    kept = []
+    for ix in range(n_off[0]):
+        for iy in range(n_off[1]):
+            off = np.array([ix * step[0], iy * step[1]])
+            ok = np.ones(len(coords), dtype=bool)
+            # Neighbouring cells this shifted tile spills into
+            for dx in ([0, 1] if off[0] > 0 else [0]):
+                for dy in ([0, 1] if off[1] > 0 else [0]):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nb = coords + np.array([dx * tile[0], dy * tile[1]])
+                    ok &= np.isin(key(nb), provided_keys)
+            kept.append(coords[ok] + off)
+    out = np.unique(np.concatenate(kept, axis=0), axis=0)
+    # Optional ROI crop
+    if top_left is not None and bot_right is not None:
+        tl, br = np.asarray(top_left), np.asarray(bot_right)
+        inside = np.all(out >= tl, axis=1) & np.all(out + tile <= br, axis=1)
+        out = out[inside]
+    return out.astype(int)
+
+
 def build_wsi_from_provided_coords(slide_path, coord_path, patch_args, img_transforms, vis_params, mask_path, mask_file):
     """
     Build the WSI object and its patch dataset from a pre-computed coordinates
@@ -480,16 +522,17 @@ def draw_blockmap(heatmap_save_path, scores, coords, slide_path, wsi_object, hea
     del heatmap
 
 def draw_final_heatmap(scores, coords, slide_path, wsi_object, heatmap_args, vis_patch_size, patch_args,
-                        top_left, bot_right, p_slide_save_dir, slide_id):
+                        top_left, bot_right, p_slide_save_dir, slide_id, tag=''):
+    """`tag` (e.g. '_class_<label>') is inserted before the file extension."""
     # if ref_scores were already used to normalize `scores` upstream, don't rescale again here
     scaling = 'none' if heatmap_args.use_ref_scores else getattr(heatmap_args, 'scaling', 'minmax')
     heatmap_vis_args = {'scaling': scaling, 'vis_level': heatmap_args.vis_level, 'blur': heatmap_args.blur,
                          'custom_downsample': heatmap_args.custom_downsample}
-    heatmap_save_name = '{}_{}_roi_{}_blur_{}_rs_{}_bc_{}_a_{}_l_{}_bi_{}_{}.{}'.format(
+    heatmap_save_name = '{}_{}_roi_{}_blur_{}_rs_{}_bc_{}_a_{}_l_{}_bi_{}_{}{}.{}'.format(
         slide_id, float(patch_args.overlap), int(heatmap_args.use_roi), int(heatmap_args.blur),
         int(heatmap_args.use_ref_scores), int(heatmap_args.blank_canvas), float(heatmap_args.alpha),
         int(heatmap_args.vis_level), int(heatmap_args.binarize), float(heatmap_args.binary_thresh),
-        heatmap_args.save_ext)
+        tag, heatmap_args.save_ext)
     if os.path.isfile(os.path.join(p_slide_save_dir, heatmap_save_name)):
         return
     heatmap = drawHeatmap(scores, coords, slide_path, wsi_object=wsi_object, cmap=heatmap_args.cmap,
@@ -589,6 +632,16 @@ def process_slide(i, process_stack, patch_args, data_args, exp_args, heatmap_arg
         img_path = os.path.join(p_slide_save_dir, heatmap_save_name)
         save_original_slide(img_path, wsi_object, heatmap_args, vis_level, p_slide_save_dir, slide_id)
     #
+    # Which attention branches to visualise: only the predicted class (default), or every class
+    all_classes = getattr(heatmap_args, 'heatmap_all_classes', False)
+    if all_classes:
+        A_all = get_all_attention_scores(model, features, model_type=model_args.model_type)  # (N, C)
+        if A_all.shape[1] == 1:
+            print('model has a single attention branch (e.g. CLAM_SB) -- heatmap_all_classes has no effect')
+            all_classes = False
+    class_tags = {c: '_class_{}'.format(str(reverse_label_dict[c]).replace(' ', '-').replace('/', '-'))
+                  for c in range(exp_args.n_classes)} if all_classes else {}
+    #
     heatmap_nooverlap_path = os.path.join(r_slide_save_dir, '{}_blockmap.png'.format(slide_id))
     heatmap_overlap_path = os.path.join(r_slide_save_dir, '{}_{}_roi_{}.h5'.format(slide_id, patch_args.overlap, heatmap_args.use_roi))
     wsi_kwargs = {'top_left': top_left, 'bot_right': bot_right, 'patch_size': patch_size, 'step_size': step_size, 'custom_downsample': patch_args.custom_downsample, 'level': patch_args.patch_level, 'use_center_shift': heatmap_args.use_center_shift}
@@ -598,14 +651,32 @@ def process_slide(i, process_stack, patch_args, data_args, exp_args, heatmap_arg
     # Sample top-k patches
     sample_topk_patches(A, coords, sample_args, wsi_object, label, Y_hat, patch_args, exp_args, slide_id) 
     # Heatmap without overlapping
-    draw_blockmap(heatmap_nooverlap_path, A, coords, slide_path, wsi_object, heatmap_args, vis_patch_size, r_slide_save_dir, slide_id)
+    if all_classes:
+        for c, tag in class_tags.items():
+            blockmap_path_c = heatmap_nooverlap_path.replace('_blockmap.png', '_blockmap{}.png'.format(tag))
+            draw_blockmap(blockmap_path_c, A_all[:, c:c + 1], coords, slide_path, wsi_object, heatmap_args, vis_patch_size, r_slide_save_dir, slide_id)
+    else:
+        draw_blockmap(heatmap_nooverlap_path, A, coords, slide_path, wsi_object, heatmap_args, vis_patch_size, r_slide_save_dir, slide_id)
     #
-    # Heatnap with overlapping (slower). Exception if coordinates or features were provided.
-    # Calculate the attention scores for the overlapping patches
-    if heatmap_args.calc_heatmap and not use_provided_coords and not use_provided_features:
+    # Heatmap with overlapping (slower). Features are always re-extracted from pixels here, so the encoder must be loaded
+    # (and should match the upstream encoder if features were provided).
+    # With provided coords, the provided tiles are re-tiled at the overlap stride instead of walking CLAM contours.
+    if heatmap_args.calc_heatmap and feature_extractor is not None:
+        overlap_dataset = None
+        if use_provided_coords:
+            overlap_coords = build_overlap_coords_from_provided(roi_dataset.coords, slide_patch_size, patch_args.overlap, top_left, bot_right)
+            print('overlap tiles from provided coords: {} (from {} provided)'.format(len(overlap_coords), len(roi_dataset.coords)))
+            overlap_dataset = Wsi_Region_FromCoords(wsi_object, coords=overlap_coords, patch_size=slide_patch_size,
+                                                    level=patch_args.patch_level, t=img_transforms,
+                                                    custom_downsample=patch_args.custom_downsample)
         compute_from_patches(wsi_object=wsi_object, img_transforms=img_transforms, feature_extractor=feature_extractor,
                               model=model, model_type=model_args.model_type, batch_size=exp_args.batch_size,
-                              attn_save_path=heatmap_overlap_path, clam_pred=Y_hat, ref_scores=ref_scores, **wsi_kwargs)
+                              attn_save_path=heatmap_overlap_path, clam_pred=Y_hat, ref_scores=ref_scores,
+                              roi_dataset=overlap_dataset, all_classes=all_classes,
+                              ref_scores_all=(A_all if (all_classes and ref_scores is not None) else None),
+                              **wsi_kwargs)
+    elif heatmap_args.calc_heatmap:
+        print('calc_heatmap is set but no feature extractor is loaded -- skipping overlap heatmap')
     #
     if not os.path.isfile(heatmap_overlap_path):
         print('H5 file with overlap patches (features and coordinates) {} not found'.format(heatmap_overlap_path))
@@ -614,7 +685,15 @@ def process_slide(i, process_stack, patch_args, data_args, exp_args, heatmap_arg
         with h5py.File(heatmap_overlap_path, 'r') as file:
             fine_scores = file['attention_scores'][:]
             fine_coords = file['coords'][:]
-        draw_final_heatmap(fine_scores, fine_coords, slide_path, wsi_object, heatmap_args, vis_patch_size, patch_args, top_left, bot_right, p_slide_save_dir, slide_id)
+            fine_scores_all = file['attention_scores_all'][:] if 'attention_scores_all' in file else None
+        if all_classes and fine_scores_all is not None:
+            for c, tag in class_tags.items():
+                draw_final_heatmap(fine_scores_all[:, c:c + 1], fine_coords, slide_path, wsi_object, heatmap_args, vis_patch_size, patch_args, top_left, bot_right, p_slide_save_dir, slide_id, tag=tag)
+        else:
+            if all_classes:
+                print('{} has no per-class scores (computed without heatmap_all_classes) -- drawing the predicted class only; '
+                      'set calc_heatmap: true to recompute'.format(heatmap_overlap_path))
+            draw_final_heatmap(fine_scores, fine_coords, slide_path, wsi_object, heatmap_args, vis_patch_size, patch_args, top_left, bot_right, p_slide_save_dir, slide_id)
     
 
 
@@ -623,7 +702,8 @@ def process_slide(i, process_stack, patch_args, data_args, exp_args, heatmap_arg
 # Main
 # ---------------------------------------------------------------------------
 
-args.config_file = "/data/pa_cpgarchive/users/Catherine/P8/inference/processlist/config_test.yaml"
+#args.config_file = "/data/pa_cpgarchive/users/Catherine/P8/inference/processlist/config_test_val_study9_r0_f2.yaml"
+args.config_file = "/data/pa_cpgarchive/users/Catherine/P8/inf/processlists/config_study9_val__uni__R2_wsu90wzx_s1_fold1.yaml"
 
 # def main():
 config_path = args.config_file
@@ -648,7 +728,7 @@ print('patch_size: {} x {}, with {:.2f} overlap, step size is {} x {}'.format(
 def_seg_params, def_filter_params, def_vis_params, def_patch_params = load_default_params(data_args)
 process_stack = build_process_stack(data_args, def_seg_params, def_filter_params, def_vis_params, def_patch_params)
 
-model, feature_extractor, img_transforms = load_model_and_encoder(model_args, encoder_args, load_encoder=encoder_is_needed(process_stack, data_args))
+model, feature_extractor, img_transforms = load_model_and_encoder(model_args, encoder_args, load_encoder=heatmap_args.calc_heatmap or encoder_is_needed(process_stack, data_args))
 reverse_label_dict = build_reverse_label_dict(data_args)
 
 os.makedirs(exp_args.production_save_dir, exist_ok=True)

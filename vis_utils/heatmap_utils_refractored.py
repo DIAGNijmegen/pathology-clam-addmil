@@ -154,6 +154,27 @@ def get_attention_scores(model, features, model_type=None, clam_pred=None):
     return A, patch_logits
 
 
+def get_all_attention_scores(model, features, model_type=None):
+    """
+    Per-instance attention scores for every class branch, from a single forward
+    pass: an (N, C) array whose column c equals what get_attention_scores() returns
+    for clam_pred=c. CLAM_SB has a single, class-agnostic branch, so it returns
+    (N, 1).
+    """
+    features = features.to(device)
+    with torch.inference_mode():
+        if model_type == 'addmil':
+            logits, att_raw, results_dict = model(features)
+            patch_logits = results_dict['patch_logits']
+            patch_logits = patch_logits * patch_logits.shape[0]
+            scores = F.softmax(patch_logits, dim=1).cpu().numpy()  # same normalisation as get_attention_scores
+            scores = scores.reshape(-1, scores.shape[-1])
+        else:  # CLAM_SB / CLAM_MB
+            A = model(features, attention_only=True)  # (n_branches, N)
+            scores = A.view(A.size(0), -1).T.cpu().numpy()
+    return scores
+
+
 def predict_bag(model, features, model_type=None, k=1):
     """Full-bag slide-level prediction: predicted class plus top-k class ids/probabilities."""
     features = features.to(device)
@@ -189,7 +210,8 @@ def infer_slide(model, features, model_type=None, k=1):
 
 def compute_from_patches(wsi_object, img_transforms, feature_extractor=None, clam_pred=None, model=None,
                           model_type=None, batch_size=512, attn_save_path=None, logits_coord_save_path=None, ref_scores=None,
-                          feat_save_path=None, k=1, roi_dataset=None, **wsi_kwargs):
+                          feat_save_path=None, k=1, roi_dataset=None, all_classes=False, ref_scores_all=None,
+                          **wsi_kwargs):
     """
     Stream patches from a WSI region and extract their features in batches (batching
     only matters here, since this is the expensive step over raw images). Once every
@@ -209,6 +231,11 @@ def compute_from_patches(wsi_object, img_transforms, feature_extractor=None, cla
     from `wsi_kwargs` -- this lets callers substitute a dataset built from
     pre-computed coordinates (e.g. Wsi_Region_FromCoords) when tissue contours
     were never computed for this slide.
+
+    `all_classes=True` additionally stores `attention_scores_all` (N, C) -- one
+    column per class branch -- in the attention h5, next to the predicted-class
+    `attention_scores`. `ref_scores_all` (N_ref, C) are the per-class reference
+    scores used for percentile conversion when `ref_scores` is given.
     """
     if roi_dataset is None:
         roi_dataset = Wsi_Region(wsi_object, t=img_transforms, **wsi_kwargs)
@@ -237,14 +264,23 @@ def compute_from_patches(wsi_object, img_transforms, feature_extractor=None, cla
         else:
             A, patch_logits = get_attention_scores(model, features, model_type=model_type, clam_pred=clam_pred)
 
+        A_all = get_all_attention_scores(model, features, model_type=model_type) if all_classes else None
+
         if ref_scores is not None:
             for score_idx in range(len(A)):
                 A[score_idx] = score2percentile(A[score_idx], ref_scores)
+            if A_all is not None and ref_scores_all is not None:
+                for c in range(A_all.shape[1]):
+                    ref_c = np.asarray(ref_scores_all)[:, c]
+                    A_all[:, c] = [score2percentile(s, ref_c) for s in A_all[:, c]]
 
         if logits_coord_save_path is not None:
             save_hdf5(logits_coord_save_path, {'patch_logits': patch_logits, 'coords': coords}, mode='w')
 
         if attn_save_path is not None:
-            save_hdf5(attn_save_path, {'attention_scores': A, 'coords': coords}, mode='w')
+            attn_dict = {'attention_scores': A, 'coords': coords}
+            if A_all is not None:
+                attn_dict['attention_scores_all'] = A_all
+            save_hdf5(attn_save_path, attn_dict, mode='w')
 
     return features, coords, Y_hat, ids, probs, A, patch_logits 
