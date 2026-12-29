@@ -17,5 +17,15 @@ MODEL2CONSTANTS = {
 	{
 		"mean": OPENAI_MEAN,
 		"std": OPENAI_STD
+	},
+	"virchow2":
+	{
+		"mean": IMAGENET_MEAN,
+		"std": IMAGENET_STD
+	},
+	"virchow2_full":
+	{
+		"mean": IMAGENET_MEAN,
+		"std": IMAGENET_STD
 	}
 }

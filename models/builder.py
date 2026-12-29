@@ -1,7 +1,7 @@
 import os
 from functools import partial
 import timm
-from .timm_wrapper import TimmCNNEncoder
+from .timm_wrapper import TimmCNNEncoder, Virchow2Encoder
 import torch
 from utils.constants import MODEL2CONSTANTS
 from utils.transform_utils import get_eval_transforms
@@ -54,6 +54,10 @@ def get_encoder(model_name, target_img_size=224):
         from conch.open_clip_custom import create_model_from_pretrained
         model, _ = create_model_from_pretrained("conch_ViT-B-16", CONCH_CKPT_PATH)
         model.forward = partial(model.encode_image, proj_contrast=False, normalize=False)
+    elif model_name in ('virchow2', 'virchow2_full'):
+        # 'virchow2' = class token (1280-d, slide2vec default); 'virchow2_full' = cls + mean patch token (2560-d)
+        mode = 'full' if model_name == 'virchow2_full' else 'cls'
+        model = Virchow2Encoder(mode=mode, ckpt_path=os.environ.get('VIRCHOW2_CKPT_PATH'))
     else:
         raise NotImplementedError('model {} not implemented'.format(model_name))
     

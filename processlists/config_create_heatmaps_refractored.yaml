@@ -37,7 +37,7 @@ patching_arguments:
   custom_downsample: 1
 encoder_arguments:
   # arguments for the pretrained encoder model
-  model_name: uni_v1 # currently support: resnet50_trunc, uni_v1, conch_v1, virchow2
+  model_name: uni_v1 # currently support: resnet50_trunc, uni_v1, conch_v1, virchow2 (cls, 1280-d), virchow2_full (cls + mean patch, 2560-d)
   target_img_size: 224 # resize images to this size before feeding to encoder
 model_arguments:
   # arguments for initializing model from checkpoint
@@ -71,8 +71,10 @@ heatmap_arguments:
   # whether to only compute heatmap for ROI specified by x1, x2, y1, y2
   use_roi: false
   # whether to calculate heatmap with specified overlap (by default, coarse heatmap without overlap is always calculated)
-  # Won't work if use_provided_coords or use_provided_features is True, since the patch coordinates are already fixed and tissue-segmented.
+  # With provided coords, the provided tiles are re-tiled at the overlap stride. Needs the encoder (encoder_arguments) to match the one used for provided features.
   calc_heatmap: true
+  # whether to export a heatmap for every class branch (files suffixed _class_<label>) instead of only the predicted class
+  heatmap_all_classes: false
   # whether to binarize attention scores
   binarize: false
   # binarization threshold: (0, 1)
